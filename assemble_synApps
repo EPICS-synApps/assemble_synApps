@@ -10,12 +10,17 @@ use File::Path "rmtree";
 use File::Spec;
 use Getopt::Long;
 
-my $releasefile="default";
+my $releasefile="";
 
 my %modules = ();
 my %setmodule = ();
 my %module_info = ();
 my %module_patches = ();
+
+# Module RELEASE lines emitted during this run (KEY=value form).
+# In normal mode these are written out wholesale; in --update mode they
+# patch the corresponding lines in the existing configure/RELEASE.
+my @release_lines = ();
 
 my $EPICS_BASE='/APSshare/epics/base-7.0.8';
 my $SUPPORT='R6-3';
@@ -30,11 +35,13 @@ my $CHECK;
 my $QUIET;
 my $VERBOSE;
 my $UPDATE;
+my $DEFAULTS;
 
 GetOptions ("config=s" => \$releasefile,
             "dir=s" => \$SYNAPPS_DIR,
             "base=s" => \$EPICS_BASE,
 			"set=s" => \%setmodule,
+			"defaults" => \$DEFAULTS,
             "help" => \$HELP,
 			"check" => \$CHECK,
 			"quiet" => \$QUIET,
@@ -60,6 +67,7 @@ if ($HELP)
 	print "\t--dir=<synapps dir name>\n";
 	print "\t--set <module>=<tag>\n";
 	print "\t--base=<EPICS BASE location>\n";
+	print "\t--defaults\n";
 	print "\t--update\n";
 	print "\t--quiet\n";
 	print "\t--verbose\n";
@@ -127,7 +135,7 @@ $module_info{YOKOGAWA_DAS}  = {group => "epics-modules",         repo => "Yokoga
 $module_info{XXX}           = {group => "epics-modules",         repo => "xxx"};
 
 
-if ($releasefile eq "default")
+if ($DEFAULTS)
 {
 	$modules{'ALIVE'} = 'R1-4-1';
 	$modules{'ALLENBRADLEY'} = '2.3';
@@ -183,8 +191,11 @@ if ($releasefile eq "default")
 	$modules{'XSPRESS3'} = '3.2.8';
 	$modules{'XXX'} = 'R6-3';
 }
-elsif (-e $releasefile)
+
+if ($releasefile ne "")
 {
+	die "ERROR: config file does not exist: $releasefile\n" unless -e $releasefile;
+	
 	open(my $releasehandle, "<", $releasefile);
 	
 	while(my $line = <$releasehandle>)
@@ -403,6 +414,73 @@ sub do_substitution {
 
 
 
+# Record a RELEASE line (e.g. "MOTOR=$(SUPPORT)/motor-R7-3-1") for later
+# writing. Collected in @release_lines and flushed by write_release().
+sub emit_release {
+	my ($line) = @_;
+	push @release_lines, $line;
+}
+
+
+# Write the collected RELEASE lines to configure/RELEASE.
+#
+# Normal mode: write the full file -- header, module lines, trailing
+# includes -- truncating any existing file.
+#
+# Update mode: patch the existing configure/RELEASE in place. For each
+# collected "KEY=value" line, replace the existing line with the same KEY,
+# or append it if absent. All other lines (header, other modules, trailing
+# includes) are preserved verbatim.
+sub write_release {
+	my ($header_ref, $footer_ref) = @_;
+	
+	if (!$UPDATE)
+	{
+		open(my $out, '>', "configure/RELEASE") or die("can't open RELEASE");
+		say $out $_ for @{$header_ref};
+		say $out $_ for @release_lines;
+		say $out $_ for @{$footer_ref};
+		close($out);
+		return;
+	}
+	
+	# Update mode: patch in place.
+	my @existing;
+	if (open(my $in, '<', "configure/RELEASE"))
+	{
+		while (my $line = <$in>)
+		{
+			$line =~ s/\R\z//;
+			push @existing, $line;
+		}
+		close($in);
+	}
+	
+	foreach my $new (@release_lines)
+	{
+		my ($key) = ($new =~ /^([^=]+)=/);
+		next unless defined $key;
+		
+		my $replaced = 0;
+		foreach my $line (@existing)
+		{
+			if ($line =~ /^\Q$key\E=/)
+			{
+				$line = $new;
+				$replaced = 1;
+				last;
+			}
+		}
+		
+		push @existing, $new unless $replaced;
+	}
+	
+	open(my $out, '>', "configure/RELEASE") or die("can't open RELEASE");
+	say $out $_ for @existing;
+	close($out);
+}
+
+
 # Pulls a given repo or restores it to a clean state if it already exists
 sub get_repo {
 	my @parms = @_;
@@ -412,7 +490,6 @@ sub get_repo {
 	my $RELEASE_NAME=$parms[2];
 	my $TAG=$parms[3];
 	my $FILTER_TAG=$parms[3];
-	my $REL = $parms[4];
 	
 	# Defense-in-depth: validate before shell interpolation
 	validate_tag("$RELEASE_NAME project", $PROJECT);
@@ -437,7 +514,7 @@ sub get_repo {
 		die "ERROR: Failed to checkout tag $TAG for $MODULE_NAME\n" if $? != 0;
 		chdir ".." or die "ERROR: Cannot return to parent directory: $!\n";
 		
-		say $REL "$RELEASE_NAME=\$(SUPPORT)/$FOLDER_NAME";
+		emit_release("$RELEASE_NAME=\$(SUPPORT)/$FOLDER_NAME");
 		$updated{$RELEASE_NAME} = 1;
 		
 		info "\n";
@@ -457,7 +534,7 @@ sub get_repo {
 		if (defined $current_ref && $current_ref eq $TAG)
 		{
 			info "Skipping $MODULE_NAME (already at $TAG)\n";
-			say $REL "$RELEASE_NAME=\$(SUPPORT)/$FOLDER_NAME";
+			emit_release("$RELEASE_NAME=\$(SUPPORT)/$FOLDER_NAME");
 		}
 		else
 		{
@@ -472,7 +549,7 @@ sub get_repo {
 			die "ERROR: Failed to checkout tag $TAG for $MODULE_NAME\n" if $? != 0;
 			chdir ".." or die "ERROR: Cannot return to parent directory: $!\n";
 			
-			say $REL "$RELEASE_NAME=\$(SUPPORT)/$FOLDER_NAME";
+			emit_release("$RELEASE_NAME=\$(SUPPORT)/$FOLDER_NAME");
 			$updated{$RELEASE_NAME} = 1;
 			
 			info "\n";
@@ -491,7 +568,7 @@ sub get_repo {
 		die "ERROR: Failed to checkout tag $TAG for $MODULE_NAME\n" if $? != 0;
 		chdir ".." or die "ERROR: Cannot return to parent directory: $!\n";
 		
-		say $REL "$RELEASE_NAME=\$(SUPPORT)/$FOLDER_NAME";
+		emit_release("$RELEASE_NAME=\$(SUPPORT)/$FOLDER_NAME");
 		$updated{$RELEASE_NAME} = 1;
 		
 		info "\n";
@@ -824,21 +901,22 @@ chdir "support" or die "ERROR: Cannot enter directory support: $!\n";
 
 my $SUPPORT_DIR = getcwd();
 
-open(my $RELEASE, '>', "configure/RELEASE") or die("can't open RELEASE");
-
-
-say $RELEASE  "SUPPORT=$SUPPORT_DIR";
-say $RELEASE  '-include $(SUPPORT)/configure/SUPPORT';
-say $RELEASE  '-include $(SUPPORT)/configure/SUPPORT.local';
-say $RELEASE  '-include $(SUPPORT)/configure/SUPPORT.$(EPICS_HOST_ARCH)';
-say $RELEASE  '-include $(SUPPORT)/configure/SUPPORT.$(EPICS_HOST_ARCH).local';
-say $RELEASE  "EPICS_BASE=$EPICS_BASE";
-say $RELEASE  '-include $(SUPPORT)/configure/EPICS_BASE';
-say $RELEASE  '-include $(SUPPORT)/configure/EPICS_BASE.local';
-say $RELEASE  '-include $(SUPPORT)/configure/EPICS_BASE.$(EPICS_HOST_ARCH)';
-say $RELEASE  '-include $(SUPPORT)/configure/EPICS_BASE.$(EPICS_HOST_ARCH).local';
-say $RELEASE  "";
-say $RELEASE  "";
+# Header and footer lines for a full (normal-mode) configure/RELEASE.
+# In --update mode these are left untouched in the existing file.
+my @release_header = (
+	"SUPPORT=$SUPPORT_DIR",
+	'-include $(SUPPORT)/configure/SUPPORT',
+	'-include $(SUPPORT)/configure/SUPPORT.local',
+	'-include $(SUPPORT)/configure/SUPPORT.$(EPICS_HOST_ARCH)',
+	'-include $(SUPPORT)/configure/SUPPORT.$(EPICS_HOST_ARCH).local',
+	"EPICS_BASE=$EPICS_BASE",
+	'-include $(SUPPORT)/configure/EPICS_BASE',
+	'-include $(SUPPORT)/configure/EPICS_BASE.local',
+	'-include $(SUPPORT)/configure/EPICS_BASE.$(EPICS_HOST_ARCH)',
+	'-include $(SUPPORT)/configure/EPICS_BASE.$(EPICS_HOST_ARCH).local',
+	"",
+	"",
+);
 
 
 # Pull in defined modules
@@ -846,7 +924,7 @@ foreach my $key (sort keys %modules)
 {
 	if (exists($module_info{$key}))
 	{
-		get_repo("$module_info{$key}{group}", "$module_info{$key}{repo}", "$key", "$modules{$key}", $RELEASE);
+		get_repo("$module_info{$key}{group}", "$module_info{$key}{repo}", "$key", "$modules{$key}");
 	}
 }
 
@@ -864,12 +942,12 @@ if (exists($modules{ALLENBRADLEY}))
 	if ($UPDATE && -d "allenBradley-${FILTER_TAG}")
 	{
 		info "Skipping allenBradley (already present)\n";
-		say $RELEASE "ALLEN_BRADLEY=\$(SUPPORT)/allenBradley-${FILTER_TAG}";
+		emit_release("ALLEN_BRADLEY=\$(SUPPORT)/allenBradley-${FILTER_TAG}");
 	}
 	else
 	{
 		rmtree("allenBradley-${FILTER_TAG}");
-		say $RELEASE "ALLEN_BRADLEY=\$(SUPPORT)/allenBradley-${FILTER_TAG}";
+		emit_release("ALLEN_BRADLEY=\$(SUPPORT)/allenBradley-${FILTER_TAG}");
 		
 		run_cmd("curl", "-LO", "https://epics.anl.gov/download/modules/allenBradley-${TAG}.tar.gz");
 		die "ERROR: Failed to download allenBradley-${TAG}.tar.gz\n" if $? != 0;
@@ -892,7 +970,7 @@ if (exists($modules{ALLENBRADLEY}))
 
 if (exists($modules{AREA_DETECTOR}) && (!$UPDATE || $updated{AREA_DETECTOR}))
 {
-	#get_repo("areaDetector", "areaDetector", "AREA_DETECTOR", "$modules{AREA_DETECTOR}", $RELEASE);
+	#get_repo("areaDetector", "areaDetector", "AREA_DETECTOR", "$modules{AREA_DETECTOR}");
 
 	chdir "areaDetector-$modules{AREA_DETECTOR}/configure" or die "ERROR: Cannot enter areaDetector configure directory: $!\n";
 	
@@ -928,8 +1006,8 @@ if (exists($modules{AREA_DETECTOR}) && (!$UPDATE || $updated{AREA_DETECTOR}))
 	
 	chdir ".." or die "ERROR: Cannot return to areaDetector root: $!\n";
 
-	say $RELEASE "ADCORE=\$(AREA_DETECTOR)/ADCore";
-	say $RELEASE "ADSUPPORT=\$(AREA_DETECTOR)/ADSupport";
+	emit_release("ADCORE=\$(AREA_DETECTOR)/ADCore");
+	emit_release("ADSUPPORT=\$(AREA_DETECTOR)/ADSupport");
 	
 	run_cmd("git", "submodule", "init");
 	warn "WARNING: git submodule init failed for areaDetector\n" if $? != 0;
@@ -1004,7 +1082,7 @@ if (exists($modules{MEASCOMP}) && (!$UPDATE || $updated{MEASCOMP}))
 		my $ULDAQ = $modules{ULDAQ};
 		
 		# Write ULDAQ path to support RELEASE
-		say $RELEASE "ULDAQ=\$(SUPPORT)/$MEASCOMP_DIR/libuldaq";
+		emit_release("ULDAQ=\$(SUPPORT)/$MEASCOMP_DIR/libuldaq");
 		
 		if ($UPDATE && -d "libuldaq")
 		{
@@ -1251,15 +1329,16 @@ foreach my $key (sort keys %module_patches)
 }
 
 
-say $RELEASE  "";
-say $RELEASE  "";
-say $RELEASE "-include \$(SUPPORT)/RELEASE.local";
-say $RELEASE "-include \$(SUPPORT)/RELEASE.\$(EPICS_HOST_ARCH).local";
-say $RELEASE "-include \$(SUPPORT)/configure/RELEASE.local";
-say $RELEASE "-include \$(SUPPORT)/configure/RELEASE.\$(EPICS_HOST_ARCH).local";
+my @release_footer = (
+	"",
+	"",
+	"-include \$(SUPPORT)/RELEASE.local",
+	"-include \$(SUPPORT)/RELEASE.\$(EPICS_HOST_ARCH).local",
+	"-include \$(SUPPORT)/configure/RELEASE.local",
+	"-include \$(SUPPORT)/configure/RELEASE.\$(EPICS_HOST_ARCH).local",
+);
 
-
-close($RELEASE);
+write_release(\@release_header, \@release_footer);
 
 run_cmd("make", "release");
 warn "WARNING: 'make release' failed -- module RELEASE files may be inconsistent\n" if $? != 0;

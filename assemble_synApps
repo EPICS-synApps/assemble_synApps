@@ -456,6 +456,21 @@ sub write_release {
 		close($in);
 	}
 	
+	# With no modules yet, the header includes run straight into the footer.
+	my %header_includes = map { /^\s*-?include\s+(\S+)/ ? ($1 => 1) : () } @{$header_ref};
+	my $insert = scalar @existing;
+	for (my $i = $#existing; $i >= 0; --$i)
+	{
+		next if $existing[$i] =~ /^\s*(?:#|$)/;
+		last unless $existing[$i] =~ /^\s*-?include\s+(\S+)/;
+		last if $header_includes{$1};
+		$insert = $i;
+	}
+	if ($insert < @existing)
+	{
+		--$insert while $insert && $existing[$insert - 1] =~ /^\s*$/;
+	}
+
 	foreach my $new (@release_lines)
 	{
 		my ($key) = ($new =~ /^([^=]+)=/);
@@ -464,7 +479,7 @@ sub write_release {
 		my $replaced = 0;
 		foreach my $line (@existing)
 		{
-			if ($line =~ /^\Q$key\E=/)
+			if ($line =~ /^\s*\Q$key\E\s*=/)
 			{
 				$line = $new;
 				$replaced = 1;
@@ -472,7 +487,7 @@ sub write_release {
 			}
 		}
 		
-		push @existing, $new unless $replaced;
+		splice @existing, $insert++, 0, $new unless $replaced;
 	}
 	
 	open(my $out, '>', "configure/RELEASE") or die("can't open RELEASE");
